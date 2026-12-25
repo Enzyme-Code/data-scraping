@@ -1,141 +1,156 @@
-import os
+from typing import Optional
+
 from dotenv import load_dotenv
 
-from storage import DatabaseFactory, PostgreConfig
 from domain.air.providers.client import AirClient
+from storage import DatabaseConnector, DatabaseFactory, PostgreConfig
+from utils.date import parse_taipei_datetime
 from utils.logger import set_log
+from utils.parsers import row_get, safe_float, safe_int
 
-load_dotenv()
-
-log = set_log(project_name="air/general_air_pollution")
-
-cfg = PostgreConfig(
-    host=os.getenv("PG_HOST"),
-    port=int(os.getenv("PG_PORT", 5432)),
-    user=os.getenv("PG_USER"),
-    password=os.getenv("PG_PASSWORD"),
-    database=os.getenv("DATABASE")
-)
+log = set_log(project_name="air/observations")
 
 DATA_ID = "aqx_p_432"
+DEFAULT_LIMIT = 1000
 
 FIELD_TO_COLUMN = {
     "pm2.5": "pm2_5",
     "pm2.5_avg": "pm2_5_avg",
 }
 
+TEXT_COLUMNS = {"pollutant", "status"}
+INT_COLUMNS = {"aqi", "pm10"}
+
 VALUE_COLUMNS = [
-    "aqi", "pollutant", "status", "so2", "co", "o3", "o3_8hr", "pm10",
-    "pm2_5", "no2", "nox", "no", "wind_speed", "wind_direc", "co_8hr",
-    "pm2_5_avg", "pm10_avg", "so2_avg",
+    "aqi",
+    "pollutant",
+    "status",
+    "so2",
+    "co",
+    "o3",
+    "o3_8hr",
+    "pm10",
+    "pm2_5",
+    "no2",
+    "nox",
+    "no",
+    "wind_speed",
+    "wind_direc",
+    "co_8hr",
+    "pm2_5_avg",
+    "pm10_avg",
+    "so2_avg",
 ]
 
-def safe_int(val):
-    try:
-        return int(float(val)) if val not in (None, "") else None
-    except (ValueError, TypeError):
-        return None
+_COLUMNS_SQL = ", ".join(["site_id", "publish_time"] + VALUE_COLUMNS)
+_PLACEHOLDERS_SQL = ", ".join(["%s"] * (2 + len(VALUE_COLUMNS)))
+_UPDATE_SQL = ", ".join(f"{column} = EXCLUDED.{column}" for column in VALUE_COLUMNS)
+_EXISTING_COLS_SQL = ", ".join(f"t.{column}" for column in VALUE_COLUMNS)
+_EXCLUDED_COLS_SQL = ", ".join(f"EXCLUDED.{column}" for column in VALUE_COLUMNS)
 
-def safe_float(val):
-    try:
-        return float(val) if val not in (None, "") else None
-    except (ValueError, TypeError):
-        return None
+UPSERT_OBSERVATIONS_SQL = f"""
+    INSERT INTO air.observations AS t ({_COLUMNS_SQL})
+    VALUES ({_PLACEHOLDERS_SQL})
+    ON CONFLICT (site_id, publish_time) DO UPDATE SET
+        {_UPDATE_SQL},
+        updated_at = NOW()
+    WHERE ({_EXISTING_COLS_SQL}) IS DISTINCT FROM ({_EXCLUDED_COLS_SQL});
+"""
 
-def normalize_record(record):
+
+def normalize_record(record: dict) -> dict:
     normalized = dict(record)
     for api_key, column in FIELD_TO_COLUMN.items():
         if api_key in normalized:
             normalized[column] = normalized.pop(api_key)
     return normalized
 
-def build_site_to_ticker(db_connector):
-    """
-    ticker_info.zh_name for air stations is "空氣品質 | 測站 | {sitename}",
-    where {sitename} matches the API's own "sitename" field exactly.
-    """
-    ticker_rows = db_connector.execute(
-        "SELECT id, zh_name FROM ticker.ticker_info WHERE category = 'air';"
+
+def load_active_station_ids(db_connector: DatabaseConnector) -> set[int]:
+    rows = db_connector.execute(
+        "SELECT site_id FROM air.stations WHERE is_active = TRUE;"
     )
-    site_to_ticker = {}
-    for row in ticker_rows:
-        ticker_id = row["id"] if isinstance(row, dict) else row[0]
-        zh_name = row["zh_name"] if isinstance(row, dict) else row[1]
-        if not zh_name:
+    station_ids: set[int] = set()
+    for row in rows:
+        site_id = safe_int(row_get(row, "site_id", 0))
+        if site_id is not None:
+            station_ids.add(site_id)
+    return station_ids
+
+
+def parse_observation_records(
+    air_data: list[dict],
+    active_station_ids: set[int],
+) -> list[tuple]:
+    valid_records: list[tuple] = []
+
+    for record in air_data:
+        sitename = record.get("sitename")
+        site_id = safe_int(record.get("siteid"))
+        if site_id is None or site_id not in active_station_ids:
+            log.warning(f"測站未登錄於 air.stations 或缺少 siteid: sitename={sitename}, siteid={record.get('siteid')}")
             continue
-        sitename = zh_name.split("|")[-1].strip()
-        site_to_ticker[sitename] = ticker_id
-    return site_to_ticker
 
-def update():
+        normalized = normalize_record(record)
+        publish_time = parse_taipei_datetime(normalized.get("publishtime"), log)
+        if publish_time is None:
+            log.warning(f"測站資料缺少有效 publishtime: sitename={sitename}, site_id={site_id}")
+            continue
+
+        row: list = [site_id, publish_time]
+        for column in VALUE_COLUMNS:
+            value = normalized.get(column)
+            if column in TEXT_COLUMNS:
+                cleaned = value.strip() if isinstance(value, str) else value
+                row.append(cleaned or None)
+            elif column in INT_COLUMNS:
+                row.append(safe_int(value))
+            else:
+                row.append(safe_float(value))
+
+        valid_records.append(tuple(row))
+
+    return valid_records
+
+
+def update(
+    client: Optional[AirClient] = None,
+    db_connector: Optional[DatabaseConnector] = None,
+) -> int:
+    load_dotenv()
     log.info("開始執行空氣品質即時測站資料同步排程")
-    client = AirClient(os.getenv("AIR_API_KEY"))
+
+    owns_client = client is None
+    owns_db = db_connector is None
+
+    active_client = client or AirClient()
+    active_db = db_connector or DatabaseFactory.get_connector(PostgreConfig.from_env())
 
     try:
-        air_data = client.get_air_data(DATA_ID)
-    except Exception as e:
-        log.error(f"MOENV 空氣品質 API 請求失敗: {e}", exc_info=True)
-        return
+        air_data = active_client.get_air_data(DATA_ID, limit=DEFAULT_LIMIT)
 
-    db_connector = DatabaseFactory.get_connector(cfg)
-    db_connector.connect()
+        if owns_db:
+            active_db.connect()
 
-    try:
-        site_to_ticker = build_site_to_ticker(db_connector)
-
-        valid_records = []
-        for record in air_data:
-            sitename = record.get("sitename")
-            siteid = safe_int(record.get("siteid"))
-            ticker_id = site_to_ticker.get(sitename)
-
-            if not siteid or not ticker_id:
-                log.warning(f"找不到測站對應的 ticker_id 或 site_id: {sitename}")
-                continue
-
-            normalized = normalize_record(record)
-
-            row = [ticker_id, siteid, normalized.get("publishtime")]
-            for column in VALUE_COLUMNS:
-                value = normalized.get(column)
-                if column in ("pollutant", "status"):
-                    row.append(value or None)
-                elif column == "pm10":
-                    row.append(safe_int(value))
-                else:
-                    row.append(safe_float(value))
-            valid_records.append(tuple(row))
+        active_station_ids = load_active_station_ids(active_db)
+        valid_records = parse_observation_records(air_data, active_station_ids)
 
         if not valid_records:
             log.warning("沒有可寫入的空氣品質資料")
-            return
+            return 0
 
-        columns_sql = ", ".join(["ticker_id", "site_id", "publishtime"] + VALUE_COLUMNS)
-        placeholders_sql = ", ".join(["%s"] * (3 + len(VALUE_COLUMNS)))
-        update_sql = ", ".join(f"{column} = EXCLUDED.{column}" for column in VALUE_COLUMNS)
-        existing_cols_sql = ", ".join(f"t.{column}" for column in VALUE_COLUMNS)
-        excluded_cols_sql = ", ".join(f"EXCLUDED.{column}" for column in VALUE_COLUMNS)
-
-        upsert_sql = f"""
-            INSERT INTO air.general_air_pollution AS t ({columns_sql})
-            VALUES ({placeholders_sql})
-            ON CONFLICT (ticker_id, site_id, publishtime) DO UPDATE SET
-                {update_sql},
-                update_at = CURRENT_TIMESTAMP
-            WHERE ({existing_cols_sql}) IS DISTINCT FROM ({excluded_cols_sql});
-        """
-
-        if hasattr(db_connector, "executemany"):
-            db_connector.executemany(upsert_sql, valid_records)
-        else:
-            for row in valid_records:
-                db_connector.execute(upsert_sql, row)
-
+        active_db.executemany(UPSERT_OBSERVATIONS_SQL, valid_records)
         log.info(f"成功同步 {len(valid_records)} 筆空氣品質即時資料")
+        return len(valid_records)
     except Exception as e:
-        log.error(f"寫入空氣品質資料時發生錯誤: {e}", exc_info=True)
+        log.error(f"同步空氣品質資料失敗: {e}", exc_info=True)
+        raise
     finally:
-        db_connector.close()
+        if owns_client:
+            active_client.close()
+        if owns_db:
+            active_db.close()
+
 
 if __name__ == "__main__":
     update()

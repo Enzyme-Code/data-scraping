@@ -3,6 +3,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from domain.air.providers.base import AirBase
+from domain.core import NonRetryableError
 
 
 @pytest.fixture(autouse=True)
@@ -26,26 +27,36 @@ class TestInit:
 
     def test_forwards_retry_settings_to_handler(self):
         base = AirBase(api_key="k", max_retries=5, retry_delay=1, backoff_factor=1.5)
+        assert base.debug is False
         assert base.max_retries == 5
         assert base.retry_delay == 1
         assert base.backoff_factor == 1.5
 
 
 class TestFetch:
-    def _make_response(self, payload, status_ok=True):
+    def _make_response(self, payload, status_ok=True, json_error=None, text=""):
         response = MagicMock()
-        response.json.return_value = payload
+        response.text = text
+        if json_error is not None:
+            response.json.side_effect = json_error
+        else:
+            response.json.return_value = payload
         if status_ok:
             response.raise_for_status.return_value = None
         else:
             response.raise_for_status.side_effect = Exception("HTTP error")
         return response
 
+    def test_raises_non_retryable_when_api_key_missing(self):
+        base = AirBase()
+        with pytest.raises(NonRetryableError, match="AIR_API_KEY"):
+            base._fetch("aqx_p_432")
+
     def test_builds_url_and_base_params(self, monkeypatch):
         base = AirBase(api_key="k")
         response = self._make_response([])
         mock_get = MagicMock(return_value=response)
-        monkeypatch.setattr("domain.air.providers.base.requests.get", mock_get)
+        monkeypatch.setattr(base.session, "get", mock_get)
 
         base._fetch("aqx_p_432")
 
@@ -59,7 +70,7 @@ class TestFetch:
         base = AirBase(api_key="k")
         response = self._make_response([])
         mock_get = MagicMock(return_value=response)
-        monkeypatch.setattr("domain.air.providers.base.requests.get", mock_get)
+        monkeypatch.setattr(base.session, "get", mock_get)
 
         base._fetch("aqx_p_432", limit=10, offset=20)
 
@@ -70,22 +81,48 @@ class TestFetch:
     def test_raises_for_http_error_status(self, monkeypatch):
         base = AirBase(api_key="k")
         response = self._make_response({}, status_ok=False)
-        monkeypatch.setattr("domain.air.providers.base.requests.get", MagicMock(return_value=response))
+        monkeypatch.setattr(base.session, "get", MagicMock(return_value=response))
 
         with pytest.raises(Exception, match="HTTP error"):
             base._fetch("aqx_p_432")
 
-    def test_normalizes_dates_in_response(self, monkeypatch):
-        base = AirBase(api_key="k")
+    def test_handles_plain_text_http_200_error_without_retrying(self, monkeypatch):
+        base = AirBase(api_key="bad-key", max_retries=3, retry_delay=0)
         response = self._make_response(
-            [{"monitordate": "2024/01/02", "aqi": "50"}]
+            None,
+            json_error=ValueError("No JSON"),
+            text="api_key 不存在。",
         )
-        monkeypatch.setattr("domain.air.providers.base.requests.get", MagicMock(return_value=response))
+        mock_get = MagicMock(return_value=response)
+        monkeypatch.setattr(base.session, "get", mock_get)
+
+        with pytest.raises(NonRetryableError, match="api_key 不存在"):
+            base._get_data("aqx_p_432")
+
+        assert mock_get.call_count == 1
+
+    def test_normalizes_dates_in_list_response(self, monkeypatch):
+        base = AirBase(api_key="k")
+        response = self._make_response([{"monitordate": "2024/01/02", "aqi": "50"}])
+        monkeypatch.setattr(base.session, "get", MagicMock(return_value=response))
 
         result = base._fetch("aqx_p_432")
 
         assert result[0]["monitordate"] == "2024-01-02"
         assert result[0]["aqi"] == "50"
+
+    def test_supports_dict_records_envelope_response(self, monkeypatch):
+        base = AirBase(api_key="k")
+        response = self._make_response(
+            {"records": [{"publishtime": "2024/01/02 08:00", "aqi": "42"}]}
+        )
+        monkeypatch.setattr(base.session, "get", MagicMock(return_value=response))
+
+        result = base._fetch("aqx_p_432")
+
+        assert len(result) == 1
+        assert result[0]["publishtime"] == "2024-01-02 08:00:00"
+        assert result[0]["aqi"] == "42"
 
 
 class TestNormalizeDates:
@@ -126,13 +163,13 @@ class TestNormalizeDates:
 class TestGetData:
     def test_delegates_to_fetch_via_retry(self, monkeypatch):
         base = AirBase(api_key="k")
-        mock_fetch = MagicMock(return_value={"records": []})
+        mock_fetch = MagicMock(return_value=[{"aqi": "10"}])
         monkeypatch.setattr(base, "_fetch", mock_fetch)
 
         result = base._get_data(data_id="aqx_p_432", limit=5, offset=0)
 
         mock_fetch.assert_called_once_with("aqx_p_432", limit=5, offset=0)
-        assert result == {"records": []}
+        assert result == [{"aqi": "10"}]
 
     def test_retries_on_transient_failure(self, monkeypatch):
         base = AirBase(api_key="k", retry_delay=0, backoff_factor=1)
@@ -144,11 +181,11 @@ class TestGetData:
             attempts["count"] += 1
             if attempts["count"] < 2:
                 raise ConnectionError("network blip")
-            return {"records": ["ok"]}
+            return [{"aqi": "ok"}]
 
         monkeypatch.setattr(base, "_fetch", flaky_fetch)
 
         result = base._get_data(data_id="aqx_p_432")
 
-        assert result == {"records": ["ok"]}
+        assert result == [{"aqi": "ok"}]
         assert attempts["count"] == 2
