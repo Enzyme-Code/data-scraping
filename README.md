@@ -12,7 +12,7 @@ A dedicated data ingestion engine for Taiwan weather forecasts (CWA) and real-ti
 - `domain/air/`: MOENV OpenData API v2 provider (`providers/`) and observation pipelines (`general_air_pollution`, `delete_expired_data.py`).
 - `storage/`: Abstract database factory and PostgreSQL connection-pool connector (`psycopg` v3).
 - `sql/`: Version-controlled PostgreSQL DDL (`schema.sql` and optional legacy `compat_views.sql`).
-- `script/`: Master-data initializers (`weather_location.py`, `air_location.py`) and end-to-end availability checker (`check_availability.py`).
+- `script/`: Schema & master-data initializers (`init_schema.py`, `weather_location.py`, `air_location.py`) and end-to-end availability checker (`check_availability.py`).
 - `utils/`: Shared Taipei timezone datetime parser (`date.py`), safe numeric/row parsers (`parsers.py`), and rotating logger (`logger.py`).
 - `tests/`: Unit test suite (`pytest`).
 
@@ -47,9 +47,9 @@ Copy `.env.example` to `.env` and fill in your PostgreSQL credentials and API ke
 
 Initialize the dedicated schemas (`weather` & `air`):
 ```bash
-psql -h $PG_HOST -U $PG_USER -d $DATABASE -f sql/schema.sql
+python -m script.init_schema
 ```
-*(Optional: if legacy downstream queries still reference `info.*` or `air.general_air_pollution`, also apply `sql/compat_views.sql` during transition.)*
+*(Optional: if legacy downstream queries still reference `info.*` or `air.general_air_pollution`, pass `--with-compat-views` to also apply `sql/compat_views.sql`, or apply the SQL files directly with `psql -h $PG_HOST -U $PG_USER -d $DATABASE -f sql/schema.sql`.)*
 
 ### 3. Initialize Master Data & Verify Availability
 ```bash

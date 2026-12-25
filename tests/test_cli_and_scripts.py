@@ -4,7 +4,7 @@ import pytest
 
 from cli import air as cli_air
 from cli import weather as cli_weather
-from script import air_location, weather_location
+from script import air_location, init_schema, weather_location
 
 
 class _DummyCtx:
@@ -112,3 +112,57 @@ def test_script_weather_location_inserts_into_weather_locations(monkeypatch):
     sql, rows = db.executemany.call_args[0]
     assert "weather.locations" in sql
     assert rows == [("6300100", "臺北市", "松山區", 121.55, 25.05)]
+
+
+def test_script_init_schema_applies_schema_only_by_default():
+    db = MagicMock()
+
+    applied = init_schema.run_init(db_connector=db)
+
+    assert applied == [init_schema.SCHEMA_SQL_PATH]
+    assert db.execute.call_count == 1
+    executed_sql = db.execute.call_args[0][0]
+    assert "CREATE SCHEMA IF NOT EXISTS weather;" in executed_sql
+    assert "CREATE TABLE IF NOT EXISTS air.observations" in executed_sql
+    db.connect.assert_not_called()
+    db.close.assert_not_called()
+
+
+def test_script_init_schema_applies_compat_views_when_requested():
+    db = MagicMock()
+
+    applied = init_schema.run_init(with_compat_views=True, db_connector=db)
+
+    assert applied == [init_schema.SCHEMA_SQL_PATH, init_schema.COMPAT_VIEWS_SQL_PATH]
+    assert db.execute.call_count == 2
+    assert "CREATE SCHEMA IF NOT EXISTS weather;" in db.execute.call_args_list[0][0][0]
+    assert "CREATE OR REPLACE VIEW air.general_air_pollution" in db.execute.call_args_list[1][0][0]
+
+
+def test_script_init_schema_raises_when_sql_file_missing(tmp_path):
+    db = MagicMock()
+    missing_file = tmp_path / "missing.sql"
+
+    with pytest.raises(FileNotFoundError):
+        init_schema.run_init(db_connector=db, schema_path=missing_file)
+
+    db.execute.assert_not_called()
+
+
+def test_script_init_schema_main_parses_flag_and_handles_errors(monkeypatch):
+    captured = {}
+
+    def fake_run_init(with_compat_views=False):
+        captured["with_compat_views"] = with_compat_views
+        return []
+
+    monkeypatch.setattr(init_schema, "run_init", fake_run_init)
+    assert init_schema.main(["--with-compat-views"]) == 0
+    assert captured["with_compat_views"] is True
+
+    monkeypatch.setattr(
+        init_schema,
+        "run_init",
+        lambda with_compat_views=False: (_ for _ in ()).throw(RuntimeError("db down")),
+    )
+    assert init_schema.main([]) == 1

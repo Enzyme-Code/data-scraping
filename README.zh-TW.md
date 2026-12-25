@@ -12,7 +12,7 @@
 - `domain/air/`：環境部（MOENV）API v2 Provider 與即時空品同步 Pipeline（`general_air_pollution`、`delete_expired_data.py`）。
 - `storage/`：資料庫抽象工廠與 PostgreSQL 連線池實作（`psycopg` v3）。
 - `sql/`：納入版控的資料庫 Schema DDL（`schema.sql` 與可選過渡視圖 `compat_views.sql`）。
-- `script/`：地理／測站主檔初始化腳本（`weather_location.py`、`air_location.py`）與端對端可用性檢查（`check_availability.py`）。
+- `script/`：資料庫 Schema 與地理／測站主檔初始化腳本（`init_schema.py`、`weather_location.py`、`air_location.py`）與端對端可用性檢查（`check_availability.py`）。
 - `utils/`：台北時區時間解析（`date.py`）、數值安全轉型（`parsers.py`）與日誌工具（`logger.py`）。
 - `tests/`：單元測試（`pytest`）。
 
@@ -47,9 +47,9 @@ pip install -r requirements-dev.txt
 
 套用天氣／空汙專屬 Schema：
 ```bash
-psql -h $PG_HOST -U $PG_USER -d $DATABASE -f sql/schema.sql
+python -m script.init_schema
 ```
-*（選用：若下游服務如 AeroPulse 在遷移過渡期仍查詢舊表 `info.*` 或 `air.general_air_pollution`，可另行套用 `sql/compat_views.sql`。）*
+*（選用：若下游服務如 AeroPulse 在遷移過渡期仍查詢舊表 `info.*` 或 `air.general_air_pollution`，可加上 `--with-compat-views` 一併套用 `sql/compat_views.sql`，或改用 `psql -h $PG_HOST -U $PG_USER -d $DATABASE -f sql/schema.sql` 直接執行 SQL 檔。）*
 
 ### 3. 初始化主檔與檢查資料可用性
 ```bash
