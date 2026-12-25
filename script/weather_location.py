@@ -1,103 +1,97 @@
-import os
-from dotenv import load_dotenv
-from storage import DatabaseFactory, PostgreConfig
-from domain.weather.providers.client import WeatherClient
-from utils.logger import set_log
+import sys
+from typing import Optional
 
-load_dotenv()
+from dotenv import load_dotenv
+
+from domain.weather.pipelines.config import ONE_WEEK_DATA_IDS
+from domain.weather.pipelines.utils import get_locations, get_records_node
+from domain.weather.providers.client import WeatherClient
+from storage import DatabaseConnector, DatabaseFactory, PostgreConfig
+from utils.logger import set_log
+from utils.parsers import safe_float
+
 log = set_log(project_name="weather/init_locations")
 
-cfg = PostgreConfig(
-    host=os.getenv("PG_HOST"),
-    port=int(os.getenv("PG_PORT", 5432)),
-    user=os.getenv("PG_USER"),
-    password=os.getenv("PG_PASSWORD"),
-    database=os.getenv("DATABASE")
-)
+UPSERT_WEATHER_LOCATIONS_SQL = """
+    INSERT INTO weather.locations (geocode, county_name, township_name, longitude, latitude)
+    VALUES (%s, %s, %s, %s, %s)
+    ON CONFLICT (geocode) DO UPDATE SET
+        county_name = EXCLUDED.county_name,
+        township_name = EXCLUDED.township_name,
+        longitude = EXCLUDED.longitude,
+        latitude = EXCLUDED.latitude,
+        updated_at = NOW();
+"""
 
-TICKER_MAP_1WEEK = {
-    "sys.wea.cwa.il.1week": "F-D0047-003", "sys.wea.cwa.ty.1week": "F-D0047-007",
-    "sys.wea.cwa.hsh.1week": "F-D0047-011", "sys.wea.cwa.ml.1week": "F-D0047-015",
-    "sys.wea.cwa.ch.1week": "F-D0047-019", "sys.wea.cwa.nt.1week": "F-D0047-023",
-    "sys.wea.cwa.yl.1week": "F-D0047-027", "sys.wea.cwa.cyh.1week": "F-D0047-031",
-    "sys.wea.cwa.pt.1week": "F-D0047-035", "sys.wea.cwa.tt.1week": "F-D0047-039",
-    "sys.wea.cwa.hl.1week": "F-D0047-043", "sys.wea.cwa.ph.1week": "F-D0047-047",
-    "sys.wea.cwa.kl.1week": "F-D0047-051", "sys.wea.cwa.hsc.1week": "F-D0047-055",
-    "sys.wea.cwa.cyc.1week": "F-D0047-059", "sys.wea.cwa.tp.1week": "F-D0047-063",
-    "sys.wea.cwa.kh.1week": "F-D0047-067", "sys.wea.cwa.ntpc.1week": "F-D0047-071",
-    "sys.wea.cwa.tc.1week": "F-D0047-075", "sys.wea.cwa.tn.1week": "F-D0047-079",
-    "sys.wea.cwa.mz.1week": "F-D0047-083", "sys.wea.cwa.km.1week": "F-D0047-087"
-}
 
-def run_init():
+def run_init(
+    client: Optional[WeatherClient] = None,
+    db_connector: Optional[DatabaseConnector] = None,
+) -> int:
+    load_dotenv()
     log.info("開始執行全台鄉鎮市地理主檔初始化程序")
-    client = WeatherClient(api_key=os.getenv("WEATHER_API_KEY"))
-    
-    try:
-        db_connector = DatabaseFactory.get_connector(cfg)
-        db_connector.connect()
-    except Exception as e:
-        log.critical(f"資料庫連線失敗: {e}")
-        return
 
-    location_master_set = {}
+    owns_client = client is None
+    owns_db = db_connector is None
 
-    for ticker_code, data_id in TICKER_MAP_1WEEK.items():
-        log.info(f"正在下載接口: {data_id}")
-        try:
-            raw_response = client.get_rest_data(data_id=data_id)
-            records_node = raw_response[0].get('records', {})
-            locations_list = records_node.get('Locations') or records_node.get('locations', [])
-            if not locations_list or not locations_list[0]: continue
+    active_client = client or WeatherClient()
+    active_db = db_connector or DatabaseFactory.get_connector(PostgreConfig.from_env())
 
-            dataset = locations_list[0]
-            county_name = dataset.get("LocationsName") or dataset.get("locationsName")
-            location_array = dataset.get('Location') or dataset.get('location', [])
-
-            for loc in location_array:
-                township_name = loc.get("LocationName") or loc.get("locationName")
-                geocode = loc.get("Geocode") or loc.get("geocode")
-                lat = float(loc.get("Latitude")) if loc.get("Latitude") else None
-                lon = float(loc.get("Longitude")) if loc.get("Longitude") else None
-
-                if geocode and geocode not in location_master_set:
-                    # 依據資料表欄位順序打包：geocode, county_name, township_name, longitude (lon), latitude (lat)
-                    location_master_set[geocode] = (geocode, county_name, township_name, lon, lat)
-
-        except Exception as err:
-            log.error(f"下載或解析地理主檔時發生錯誤 (接口: {data_id}): {err}")
-            continue
-
-    if not location_master_set:
-        log.warning("未收集到任何鄉鎮地理資訊，終止寫入。")
-        db_connector.close()
-        return
+    location_master: dict[str, tuple] = {}
+    failed_counties: list[str] = []
 
     try:
-        log.info(f"成功收集到共 {len(location_master_set)} 筆全台鄉鎮地理座標主檔，準備批次寫入...")
-        
-        upsert_sql = """
-            INSERT INTO info.weather_location_info (geocode, county_name, township_name, longitude, latitude)
-            VALUES (%s, %s, %s, %s, %s)
-            ON CONFLICT (geocode) DO UPDATE SET
-                county_name = EXCLUDED.county_name,
-                township_name = EXCLUDED.township_name,
-                longitude = EXCLUDED.longitude,
-                latitude = EXCLUDED.latitude
-        """
-        
-        master_list = list(location_master_set.values())
-        if hasattr(db_connector, 'executemany'):
-            db_connector.executemany(upsert_sql, master_list)
-        else:
-            for row in master_list:
-                db_connector.execute(upsert_sql, row)
-                
+        for county_label, data_id in ONE_WEEK_DATA_IDS.items():
+            log.info(f"正在下載鄉鎮地理主檔: county={county_label}, data_id={data_id}")
+            try:
+                raw_response = active_client.get_rest_data(data_id=data_id)
+                records_node = get_records_node(raw_response)
+                locations_groups = records_node.get("Locations") or records_node.get("locations") or []
+                if not locations_groups or not locations_groups[0]:
+                    continue
+
+                dataset = locations_groups[0]
+                county_name = dataset.get("LocationsName") or dataset.get("locationsName") or county_label
+                location_array = get_locations(records_node)
+
+                for loc in location_array:
+                    township_name = loc.get("LocationName") or loc.get("locationName")
+                    geocode = loc.get("Geocode") or loc.get("geocode")
+                    lat = safe_float(loc.get("Latitude") or loc.get("latitude"))
+                    lon = safe_float(loc.get("Longitude") or loc.get("longitude"))
+
+                    if geocode and geocode not in location_master:
+                        location_master[geocode] = (geocode, county_name, township_name, lon, lat)
+            except Exception as err:
+                failed_counties.append(f"{county_label}({data_id})")
+                log.error(f"下載或解析地理主檔失敗 (county={county_label}, data_id={data_id}): {err}")
+
+        if not location_master:
+            raise RuntimeError("未收集到任何鄉鎮地理資訊，終止寫入。")
+
+        if owns_db:
+            active_db.connect()
+
+        master_list = list(location_master.values())
+        log.info(f"成功收集到 {len(master_list)} 筆全台鄉鎮地理主檔，準備批次寫入...")
+        active_db.executemany(UPSERT_WEATHER_LOCATIONS_SQL, master_list)
         log.info("全台鄉鎮市地理主檔初始化成功")
-    except Exception as db_err:
-        log.error(f"批次寫入維度表時發生資料庫異常: {db_err}", exc_info=True)
+
+        if failed_counties:
+            raise RuntimeError(
+                f"有 {len(failed_counties)} 個縣市地理主檔下載失敗: {', '.join(failed_counties)}"
+            )
+
+        return len(master_list)
     finally:
-        db_connector.close()
+        if owns_client:
+            active_client.close()
+        if owns_db:
+            active_db.close()
+
 
 if __name__ == "__main__":
-    run_init()
+    try:
+        run_init()
+    except Exception:
+        sys.exit(1)

@@ -1,24 +1,31 @@
-from typing import List, Dict, Any, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
-from psycopg_pool import ConnectionPool
+from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+
+from utils.logger import set_log
 
 from .base import DatabaseConnector
 from .config import PostgreConfig
+
+log = set_log(project_name="storage/postgres")
 
 
 class PostgreSQLConnector(DatabaseConnector):
     def __init__(self, config: PostgreConfig):
         super().__init__(config)
-        self._pool = None
-        self._conninfo = (
-            f"host={config.host} port={config.port} "
-            f"user={config.user} password={config.password} "
-            f"dbname={config.database}"
+        self._pool: Optional[ConnectionPool] = None
+        self._conninfo = make_conninfo(
+            host=config.host,
+            port=config.port,
+            user=config.user,
+            password=config.password,
+            dbname=config.database,
         )
 
-    def connect(self):
-        """initialize connection pool"""
+    def connect(self) -> None:
+        """Initialize connection pool."""
         if self._pool is None:
             try:
                 self._pool = ConnectionPool(
@@ -30,10 +37,14 @@ class PostgreSQLConnector(DatabaseConnector):
                     open=True,
                 )
             except Exception as e:
-                print(f"[Postgres Error] fail to create connection pool: {e}")
+                log.error(f"Failed to create PostgreSQL connection pool: {e}", exc_info=True)
                 raise
 
-    def execute(self, query: str, params: Optional[tuple] = None) -> List[Dict[str, Any]]:
+    def execute(
+        self,
+        query: str,
+        params: Optional[Sequence[Any]] = None,
+    ) -> List[Dict[str, Any]]:
         if self._pool is None:
             self.connect()
 
@@ -46,18 +57,16 @@ class PostgreSQLConnector(DatabaseConnector):
                         return cur.fetchall()
 
                     return []
-
         except Exception as e:
-            print(f"[Postgres Error] fail to execute SQL : {query} | error: {e}")
+            log.error(f"Failed to execute SQL: {query} | error: {e}", exc_info=True)
             raise
 
-    def executemany(self, query: str, params_seq: Sequence[tuple]) -> int:
-        """
-        批次執行同一個 SQL。
-
-        這會讓 pipeline 不再逐筆呼叫 execute()，
-        而是同一批資料共用同一個 connection / cursor。
-        """
+    def executemany(
+        self,
+        query: str,
+        params_seq: Sequence[Sequence[Any]],
+    ) -> int:
+        """Execute a parameterized SQL statement across a batch of rows."""
         if self._pool is None:
             self.connect()
 
@@ -69,18 +78,17 @@ class PostgreSQLConnector(DatabaseConnector):
                 with conn.cursor() as cur:
                     cur.executemany(query, params_seq)
                     return cur.rowcount
-
         except Exception as e:
-            print(f"[Postgres Error] fail to executemany SQL : {query} | error: {e}")
+            log.error(f"Failed to executemany SQL: {query} | error: {e}", exc_info=True)
             raise
 
-    def close(self):
+    def close(self) -> None:
         if self._pool:
             self._pool.close()
             self._pool = None
 
     def is_healthy(self) -> bool:
-        """check if database alive"""
+        """Check if database connection pool is alive."""
         if self._pool is None:
             return False
 

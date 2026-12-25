@@ -1,48 +1,51 @@
-import os
+from typing import Optional
+
 from dotenv import load_dotenv
 
-from storage import DatabaseFactory, PostgreConfig
+from storage import DatabaseConnector, DatabaseFactory, PostgreConfig
 from utils.logger import set_log
 
-load_dotenv()
 log = set_log(project_name="weather/purge_job")
 
-cfg = PostgreConfig(
-    host=os.getenv("PG_HOST"),
-    port=int(os.getenv("PG_PORT", 5432)),
-    user=os.getenv("PG_USER"),
-    password=os.getenv("PG_PASSWORD"),
-    database=os.getenv("DATABASE")
+PURGE_QUERIES = (
+    (
+        "forecast_36hour",
+        "DELETE FROM weather.forecast_36hour WHERE end_time < NOW() - INTERVAL '1 hour';",
+    ),
+    (
+        "forecast_three_days",
+        "DELETE FROM weather.forecast_three_days WHERE data_time < NOW() - INTERVAL '1 hour';",
+    ),
+    (
+        "forecast_one_week",
+        "DELETE FROM weather.forecast_one_week WHERE end_time < NOW() - INTERVAL '1 hour';",
+    ),
 )
 
-def purge_expired_data():
+
+def purge_expired_data(db_connector: Optional[DatabaseConnector] = None) -> None:
+    load_dotenv()
     log.info("啟動過期天氣預報數據清理任務")
-    try:
-        db_connector = DatabaseFactory.get_connector(cfg)
-        db_connector.connect()
-    except Exception as e:
-        log.critical(f"清理任務連線資料庫失敗: {e}", exc_info=True)
-        return
+
+    owns_db = db_connector is None
+    active_db = db_connector or DatabaseFactory.get_connector(PostgreConfig.from_env())
 
     try:
-        purge_36h = "DELETE FROM weather.forecast_36hour WHERE end_time < (NOW() AT TIME ZONE 'Asia/Taipei' - INTERVAL '1 hour');"
-        db_connector.execute(purge_36h)
-        log.info("forecast_36hour 過期歷史時段切除完畢")
+        if owns_db:
+            active_db.connect()
 
-        purge_3day = "DELETE FROM weather.forecast_three_days WHERE data_time < (NOW() AT TIME ZONE 'Asia/Taipei' - INTERVAL '1 hour');"
-        db_connector.execute(purge_3day)
-        log.info("forecast_three_days 過期歷史觀測點切除完畢")
+        for table_label, query in PURGE_QUERIES:
+            active_db.execute(query)
+            log.info(f"{table_label} 過期資料清理完畢")
 
-        purge_1week = "DELETE FROM weather.forecast_one_week WHERE end_time < (NOW() AT TIME ZONE 'Asia/Taipei' - INTERVAL '1 hour');"
-        db_connector.execute(purge_1week)
-        log.info("forecast_one_week 過期歷史長週期區間切除完畢")
-
-        log.info("過期預報數據清理完畢")
-
+        log.info("過期天氣預報數據清理完畢")
     except Exception as e:
-        log.error(f"執行清除任務時發生異常: {e}", exc_info=True)
+        log.error(f"執行天氣過期資料清理任務時發生異常: {e}", exc_info=True)
+        raise
     finally:
-        db_connector.close()
+        if owns_db:
+            active_db.close()
+
 
 if __name__ == "__main__":
     purge_expired_data()
